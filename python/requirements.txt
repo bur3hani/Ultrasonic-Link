@@ -1,0 +1,10 @@
+# Core DSP & Numerical Signal Processing
+numpy>=1.26.0,<3.0.0
+scipy>=1.12.0,<2.0.0
+
+# Real-Time Hardware Audio I/O (PortAudio bindings)
+sounddevice>=0.4.6,<1.0.0
+
+# Official Model Context Protocol (MCP) Python SDK (FastMCP)
+mcp>=1.2.0,<2.0.0
+pydantic>=2.6.0,<3.0.0

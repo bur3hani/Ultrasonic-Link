@@ -1,0 +1,6 @@
+{
+  "name": "Ultrasonic Link — Dual-Band Acoustic Modem & MCP",
+  "description": "Dual-band hybrid acoustic communication protocol workbench and Python MCP prototype supporting ultrasonic 4-MFSK frequency hopping and parallel 900 Hz audible Morse signaling.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
