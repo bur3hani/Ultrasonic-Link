@@ -18,7 +18,8 @@ with two simultaneous signaling bands:
 Packet Frame Structure (Ultrasonic Band):
   [Sync Chirp: 20 ms 18.0->20.0 kHz] + [Guard: 10 ms]
   [Header: 1 Byte (4 x 2-bit symbols)]
-      bits [7:6] Mode     : 01 Silent M2M | 10 Human Alert + M2M | 11 Human Audible Only
+      bits [7:6] Mode     : 00 Sync Beacon / Wake Handoff | 01 Silent M2M |
+                            10 Human Alert + M2M | 11 Human Audible Only
       bits [5:2] TargetID : 0000 Broadcast | 0001..1111 Node 1..15
       bits [1:0] Priority : 00 Low | 01 Normal | 10 High | 11 Critical
   [Payload: Variable-length ASCII/JSON -> Morse -> 2-bit pairs]
@@ -89,6 +90,7 @@ SYM_EOF: int = 0b11
 class PacketMode(IntEnum):
     """2-bit protocol operating mode encoded in header bits [7:6]."""
 
+    SYNC_BEACON = 0b00  # Off-grid Earth-pulse / infrasound wake handoff & clock sync
     SILENT_M2M = 0b01
     HUMAN_ALERT_M2M = 0b10
     HUMAN_AUDIBLE_ONLY = 0b11
@@ -202,6 +204,8 @@ class AcousticPacket:
     sync_confidence: float = 0.0
     timestamp: float = field(default_factory=time.time)
     band: str = "ultrasonic"
+    rx_trigger: str = "continuous"  # "continuous" | "earth_pulse_window" | "infrasound_beacon"
+    sync_epoch: Optional[int] = None
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -216,6 +220,8 @@ class AcousticPacket:
             "snr_db": round(self.snr_db, 2),
             "sync_confidence": round(self.sync_confidence, 4),
             "band": self.band,
+            "rx_trigger": self.rx_trigger,
+            "sync_epoch": self.sync_epoch,
             "timestamp": round(self.timestamp, 3),
         }
 
@@ -262,7 +268,7 @@ def pack_header(mode: PacketMode, target_id: int, priority: PacketPriority) -> i
 def unpack_header(header_byte: int) -> Tuple[PacketMode, int, PacketPriority]:
     """Unpack 1-byte header into (PacketMode, target_id, PacketPriority)."""
     mode_val = (header_byte >> 6) & 0x03
-    if mode_val not in (1, 2, 3):
+    if mode_val not in (0, 1, 2, 3):
         raise ValueError(f"Invalid mode bits: {mode_val:02b}")
     target_id = (header_byte >> 2) & 0x0F
     priority_val = header_byte & 0x03
@@ -545,8 +551,8 @@ class AcousticModem:
         lead_n = int(self.sample_rate * lead_silence_ms / 1000.0)
         tail_n = int(self.sample_rate * tail_silence_ms / 1000.0)
 
-        # Build ultrasonic M2M waveform (for SILENT_M2M and HUMAN_ALERT_M2M)
-        if mode in (PacketMode.SILENT_M2M, PacketMode.HUMAN_ALERT_M2M):
+        # Build ultrasonic M2M waveform (for SYNC_BEACON, SILENT_M2M, and HUMAN_ALERT_M2M)
+        if mode in (PacketMode.SYNC_BEACON, PacketMode.SILENT_M2M, PacketMode.HUMAN_ALERT_M2M):
             ultra_parts: List[np.ndarray] = [
                 np.zeros(lead_n, dtype=np.float64),
                 self._sync_chirp_tx,
@@ -581,7 +587,7 @@ class AcousticModem:
         ultra_padded[: len(ultrasonic_track)] = ultrasonic_track
         human_padded[: len(human_track)] = human_track
 
-        if mode == PacketMode.SILENT_M2M:
+        if mode in (PacketMode.SYNC_BEACON, PacketMode.SILENT_M2M):
             mixed = 0.85 * ultra_padded
         elif mode == PacketMode.HUMAN_ALERT_M2M:
             mixed = 0.55 * ultra_padded + human_padded
@@ -599,6 +605,23 @@ class AcousticModem:
             symbols=frame_symbols,
             morse_string=morse_str,
             duration_s=total_len / self.sample_rate,
+        )
+
+    def encode_wake_handoff(
+        self,
+        target_id: int = 0,
+        sync_epoch: int = 0,
+        drift_ppm: float = 0.0,
+        next_burst_ms: int = 120,
+        priority: PacketPriority = PacketPriority.HIGH,
+    ) -> EncodedFrame:
+        """Encode a Mode 00 SYNC_BEACON / WAKE_HANDOFF frame to confirm clock lock."""
+        payload = f'{{"HND":"LOCK","EP":{int(sync_epoch)},"PPM":{int(round(drift_ppm))},"MS":{int(next_burst_ms)}}}'
+        return self.encode_packet(
+            payload=payload,
+            target_id=target_id,
+            mode=PacketMode.SYNC_BEACON,
+            priority=priority,
         )
 
     # -----------------------------------------------------------------------
@@ -664,6 +687,8 @@ class AcousticModem:
         self,
         audio: np.ndarray,
         target_filter: Optional[int] = None,
+        rx_trigger: str = "continuous",
+        sync_epoch: Optional[int] = None,
     ) -> List[AcousticPacket]:
         """Scan a raw 48 kHz audio buffer and return all CRC-8 validated ultrasonic packets."""
         if audio.ndim > 1:
@@ -769,6 +794,8 @@ class AcousticModem:
                     snr_db=snr_db,
                     sync_confidence=sync_score,
                     band="ultrasonic",
+                    rx_trigger=rx_trigger,
+                    sync_epoch=sync_epoch,
                 )
             )
 
@@ -986,11 +1013,110 @@ def run_loopback_suite(echo_ms: float = 12.5, echo_gain: float = 0.42, snr_db: f
     return all_passed
 
 
+def run_earth_pulse_handoff_sim(
+    pulse_mode: str = "schumann",
+    echo_ms: float = 12.5,
+    echo_gain: float = 0.42,
+    snr_db: float = 10.0,
+) -> bool:
+    """End-to-end Tri-Band simulation: Earth-pulse PLL lock + infrasound wake -> ultrasonic handoff."""
+    from earth_pulse_sync import EarthPulseMode, run_offline_earth_pulse_test
+
+    mode_enum = EarthPulseMode(pulse_mode)
+    sim_dur = 26.0 if mode_enum == EarthPulseMode.MICROBAROM else 14.0
+    beacon_at = 18.0 if mode_enum == EarthPulseMode.MICROBAROM else 9.0
+
+    print("=" * 72)
+    print(f"Tri-Band Off-Grid Simulation — Earth-Pulse ({mode_enum.value}) + Ultrasonic Handoff")
+    print("=" * 72)
+
+    status, wake_events = run_offline_earth_pulse_test(
+        pulse_mode=mode_enum,
+        duration_s=sim_dur,
+        drift_ppm=180.0,
+        noise_std=0.25,
+        inject_beacon_at_s=beacon_at,
+    )
+
+    print(
+        f"  PLL Lock   : {status.phase_locked} (conf={status.lock_confidence:.3f}, "
+        f"freq={status.detected_freq_hz:.4f} Hz, drift={status.clock_drift_ppm:+.1f} ppm)"
+    )
+    print(f"  Wake Events: {len(wake_events)} fired")
+    for ev in wake_events:
+        print(
+            f"    - {ev.source:18s} | epoch={ev.sync_epoch} | "
+            f"freq={ev.frequency_hz:.2f} Hz | snr={ev.snr_db:.1f} dB"
+        )
+
+    beacon_event = next((e for e in wake_events if e.source == "infrasound_beacon"), None)
+    window_event = next((e for e in wake_events if e.source == "earth_pulse_window"), None)
+    active_ev = beacon_event or window_event
+
+    modem = AcousticModem()
+    handoff_frame = modem.encode_wake_handoff(
+        target_id=3,
+        sync_epoch=active_ev.sync_epoch if active_ev else 1,
+        drift_ppm=status.clock_drift_ppm,
+        next_burst_ms=120,
+    )
+    rx_audio = simulate_acoustic_channel(
+        handoff_frame.waveform,
+        echo_delay_ms=echo_ms,
+        echo_attenuation=echo_gain,
+        snr_db=snr_db,
+        seed=777,
+    )
+    decoded = modem.demodulate_buffer(
+        rx_audio,
+        rx_trigger=active_ev.source if active_ev else "infrasound_beacon",
+        sync_epoch=active_ev.sync_epoch if active_ev else 1,
+    )
+
+    handoff_ok = (
+        status.phase_locked
+        and beacon_event is not None
+        and len(decoded) == 1
+        and decoded[0].mode == PacketMode.SYNC_BEACON
+        and decoded[0].crc_valid
+    )
+
+    print("\n  Ultrasonic SYNC_BEACON Handoff:")
+    print(
+        f"    Header=0x{handoff_frame.header_byte:02X} (mode 00) | "
+        f"CRC-8=0x{handoff_frame.crc8:02X} | Duration={handoff_frame.duration_s * 1000:.1f} ms"
+    )
+    if decoded:
+        d = decoded[0]
+        print(
+            f"    RX Decoded: {d.payload} | trigger={d.rx_trigger} | "
+            f"epoch={d.sync_epoch} | SNR={d.snr_db:.1f} dB"
+        )
+    else:
+        print("    RX Decoded: <HANDOFF FAILED>")
+
+    print("=" * 72)
+    print(f"EARTH-PULSE HANDOFF RESULT: {'PASS' if handoff_ok else 'FAIL'}")
+    print("=" * 72)
+    return handoff_ok
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Dual-Band Acoustic Modem Loopback Self-Test")
+    parser = argparse.ArgumentParser(description="Tri-Band Acoustic Modem Loopback Self-Test")
     parser.add_argument("--echo-ms", type=float, default=12.5, help="Primary room echo delay (ms)")
     parser.add_argument("--echo-gain", type=float, default=0.42, help="Primary echo amplitude gain")
     parser.add_argument("--snr-db", type=float, default=10.0, help="Simulated channel AWGN SNR (dB)")
+    parser.add_argument(
+        "--earth-pulse-sim",
+        action="store_true",
+        help="Run Earth-pulse PLL clock lock + infrasound wake -> ultrasonic handoff simulation",
+    )
+    parser.add_argument(
+        "--pulse-mode",
+        choices=["schumann", "microbarom"],
+        default="schumann",
+        help="Earth-pulse oscillator mode for --earth-pulse-sim (default: schumann)",
+    )
     args = parser.parse_args()
 
     ok = run_loopback_suite(
@@ -998,4 +1124,14 @@ if __name__ == "__main__":
         echo_gain=args.echo_gain,
         snr_db=args.snr_db,
     )
+    if args.earth_pulse_sim:
+        print()
+        ep_ok = run_earth_pulse_handoff_sim(
+            pulse_mode=args.pulse_mode,
+            echo_ms=args.echo_ms,
+            echo_gain=args.echo_gain,
+            snr_db=args.snr_db,
+        )
+        ok = ok and ep_ok
+
     raise SystemExit(0 if ok else 1)

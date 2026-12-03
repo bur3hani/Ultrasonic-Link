@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Mic, MicOff, Play, RefreshCw, Square, Volume2, Code, Radio, Zap, Cpu, ArrowUpRight, Terminal, Check, Copy } from 'lucide-react';
+import { Mic, MicOff, Play, RefreshCw, Square, Volume2, Code, Radio, Zap, Cpu, ArrowUpRight, Terminal, Check, Copy, Waves } from 'lucide-react';
 import {
   ChannelParams,
   computeDualBandSpectrogram,
@@ -12,15 +12,17 @@ import {
   PRIORITY_LABELS,
   runLoopbackSimulation,
 } from './dsp/acousticModem';
+import { EarthPulseMode, runEarthPulseSimulation } from './dsp/earthPulseSync';
 import { webAudioEngine } from './dsp/webAudioEngine';
 import { downloadAllAsSetupScript } from './data/pythonSources';
 import { SpectrogramCanvas } from './components/SpectrogramCanvas';
 import { SignalScopePanel } from './components/SignalScopePanel';
+import { EarthPulseView } from './components/EarthPulseView';
 import { McpConsoleView } from './components/McpConsoleView';
 import { ProtocolSpecView } from './components/ProtocolSpecView';
 import { PythonCodeView } from './components/PythonCodeView';
 
-type AppTab = 'workbench' | 'mcp' | 'spec' | 'python' | 'api';
+type AppTab = 'workbench' | 'earth_pulse' | 'mcp' | 'spec' | 'python' | 'api';
 
 interface Preset {
   label: string;
@@ -53,11 +55,11 @@ const PRESETS: Preset[] = [
     payload: 'SOS LAB 04',
   },
   {
-    label: 'Node Sync',
-    mode: PacketMode.SILENT_M2M,
-    targetId: 7,
+    label: 'Wake Handoff (00)',
+    mode: PacketMode.SYNC_BEACON,
+    targetId: 3,
     priority: PacketPriority.HIGH,
-    payload: 'SYNC 48K OK',
+    payload: '{"HND":"LOCK","EP":4,"MS":120}',
   },
 ];
 
@@ -90,6 +92,44 @@ export default function App() {
   // Shared Decoded Packet Inbox
   const [inbox, setInbox] = useState<DecodedPacket[]>([]);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+
+  // Earth-Pulse & Off-Grid Duty-Cycle State (< 20 Hz Layer)
+  const [pulseMode, setPulseMode] = useState<EarthPulseMode>('schumann');
+  const [offgridDutyCycle, setOffgridDutyCycle] = useState<boolean>(true);
+  const [wakeOnInfrasound, setWakeOnInfrasound] = useState<boolean>(true);
+  const [beaconFreqHz, setBeaconFreqHz] = useState<number>(14.0);
+  const [driftPpm, setDriftPpm] = useState<number>(180);
+  const [earthNoiseStd, setEarthNoiseStd] = useState<number>(0.25);
+  const [injectBeacon, setInjectBeacon] = useState<boolean>(true);
+  const [earthSimSeed, setEarthSimSeed] = useState<number>(2026);
+
+  const earthPulseSim = useMemo(
+    () =>
+      runEarthPulseSimulation({
+        pulseMode,
+        beaconFreqHz,
+        driftPpm,
+        noiseStd: earthNoiseStd,
+        injectBeacon,
+        seed: earthSimSeed,
+      }),
+    [pulseMode, beaconFreqHz, driftPpm, earthNoiseStd, injectBeacon, earthSimSeed]
+  );
+
+  const handleToggleDutyCycle = (enabled: boolean, wakeInfra: boolean) => {
+    setOffgridDutyCycle(enabled);
+    setWakeOnInfrasound(wakeInfra);
+  };
+
+  const handleInspectHandoffInWorkbench = (handoffPayload: string, handoffTargetId: number) => {
+    setMode(PacketMode.SYNC_BEACON);
+    setTargetId(handoffTargetId);
+    setPriority(PacketPriority.HIGH);
+    setPayload(handoffPayload);
+    setSelectedSymbolIdx(null);
+    setActiveTab('workbench');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   const channelParams: ChannelParams = useMemo(
     () => ({
@@ -222,18 +262,24 @@ export default function App() {
 import asyncio
 
 async def main():
-    # Initialize acoustic transceiver API node
-    txrx = AcousticTransceiver(node_id=1, loopback_mode=False)
-    txrx.start()
-    
-    # Transmit ultrasonic M2M command with optional human audible alert
+    # Initialize Tri-Band off-grid transceiver with Earth-Pulse duty cycling
+    txrx = AcousticTransceiver(
+        node_id=1,
+        loopback_mode=False,
+        offgrid_duty_cycle=True,
+        earth_pulse_mode="schumann",    # "schumann" (7.83 Hz) or "microbarom" (0.20 Hz)
+        earth_pulse_input="simulation", # or "hardware" (UDP/Serial/I2C barometer/geophone)
+    )
+    txrx.start(loop=asyncio.get_running_loop())
+
+    # Inspect Earth-pulse PLL lock & transmit a Mode 00 wake handoff + M2M burst
+    print("Earth-Pulse Sync:", txrx.get_earth_pulse_sync_status())
+    await txrx.transmit_wake_handoff(target_id=3, next_burst_ms=120)
     await txrx.transmit_packet(
         target_id=3,
         command='{"CMD":"EXEC","TASK":"SYNC"}',
         human_alert=True
     )
-    
-    print("Acoustic packet dispatched successfully via API.")
 
 asyncio.run(main())`;
 
@@ -266,10 +312,11 @@ asyncio.run(main())`;
           </div>
 
           {/* Navigation Tabs */}
-          <nav className="hidden md:flex items-center gap-2 bg-slate-900/80 border border-slate-800/80 p-1 rounded-xl shadow-inner">
+          <nav className="hidden md:flex items-center gap-1.5 bg-slate-900/80 border border-slate-800/80 p-1 rounded-xl shadow-inner overflow-x-auto">
             {(
               [
                 ['workbench', 'DSP Workbench', Cpu],
+                ['earth_pulse', 'Earth-Pulse', Waves],
                 ['mcp', 'MCP & Agents', Terminal],
                 ['api', 'Developer API', Code],
                 ['spec', 'Protocol Spec', Radio],
@@ -280,7 +327,7 @@ asyncio.run(main())`;
                 key={key}
                 type="button"
                 onClick={() => setActiveTab(key)}
-                className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-all whitespace-nowrap ${
+                className={`flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg transition-all whitespace-nowrap shrink-0 ${
                   activeTab === key
                     ? 'bg-gradient-to-r from-cyan-500 to-teal-500 text-slate-950 shadow-md shadow-cyan-500/25 font-bold'
                     : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
@@ -304,6 +351,33 @@ asyncio.run(main())`;
             </button>
           </div>
         </div>
+
+        {/* Mobile / Narrow Viewport Tab Bar */}
+        <nav className="flex md:hidden items-center gap-1.5 mt-3 pt-2.5 border-t border-slate-800/80 overflow-x-auto">
+          {(
+            [
+              ['workbench', 'Workbench'],
+              ['earth_pulse', 'Earth-Pulse'],
+              ['mcp', 'MCP'],
+              ['api', 'API'],
+              ['spec', 'Spec'],
+              ['python', 'Python'],
+            ] as Array<[AppTab, string]>
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setActiveTab(key)}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 transition-colors ${
+                activeTab === key
+                  ? 'bg-cyan-500 text-slate-950 font-bold'
+                  : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
       </header>
 
       {/* Main Content Area */}
@@ -317,13 +391,13 @@ asyncio.run(main())`;
                 <div className="space-y-2 max-w-2xl">
                   <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-xs font-semibold tracking-wide">
                     <Zap className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>Dual-Band Acoustic Protocol &amp; API Suite</span>
+                    <span>Tri-Band Off-Grid Acoustic Protocol &amp; API Suite</span>
                   </div>
                   <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
-                    High-Speed Ultrasonic M2M &amp; Human Morse Signaling
+                    Ultrasonic M2M, Human Morse &amp; Earth-Pulse Sync
                   </h1>
                   <p className="text-sm text-slate-300 leading-relaxed">
-                    Designed for autonomous AI agents, multi-device mesh routing, and robust air-gapped machine communication. Powered by Buruops Intelligence Labs.
+                    Designed for autonomous AI agents, GPS-denied off-grid clock synchronization, and air-gapped machine communication. Powered by Buruops Intelligence Labs.
                   </p>
                 </div>
 
@@ -390,6 +464,9 @@ asyncio.run(main())`;
                       }}
                       className="w-full bg-slate-950 border border-slate-700/80 rounded-xl px-3 py-2.5 text-xs font-mono text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-500"
                     >
+                      <option value={PacketMode.SYNC_BEACON}>
+                        {MODE_LABELS[PacketMode.SYNC_BEACON]}
+                      </option>
                       <option value={PacketMode.SILENT_M2M}>
                         {MODE_LABELS[PacketMode.SILENT_M2M]}
                       </option>
@@ -718,12 +795,39 @@ asyncio.run(main())`;
           </div>
         )}
 
+        {activeTab === 'earth_pulse' && (
+          <EarthPulseView
+            pulseMode={pulseMode}
+            onPulseModeChange={setPulseMode}
+            offgridDutyCycle={offgridDutyCycle}
+            wakeOnInfrasound={wakeOnInfrasound}
+            onToggleDutyCycle={handleToggleDutyCycle}
+            simResult={earthPulseSim}
+            beaconFreqHz={beaconFreqHz}
+            onBeaconFreqChange={setBeaconFreqHz}
+            driftPpm={driftPpm}
+            onDriftPpmChange={setDriftPpm}
+            noiseStd={earthNoiseStd}
+            onNoiseStdChange={setEarthNoiseStd}
+            injectBeacon={injectBeacon}
+            onInjectBeaconChange={setInjectBeacon}
+            onReseedEarthSim={() => setEarthSimSeed((s) => (s + 37) % 10000)}
+            channelParams={channelParams}
+            onHandoffPacket={pushToInbox}
+            onInspectInWorkbench={handleInspectHandoffInWorkbench}
+          />
+        )}
+
         {activeTab === 'mcp' && (
           <McpConsoleView
             inbox={inbox}
             onPacketReceived={pushToInbox}
             onClearInbox={() => setInbox([])}
             channelParams={channelParams}
+            offgridDutyCycle={offgridDutyCycle}
+            wakeOnInfrasound={wakeOnInfrasound}
+            onToggleDutyCycle={handleToggleDutyCycle}
+            earthPulseSim={earthPulseSim}
           />
         )}
 
@@ -794,6 +898,28 @@ asyncio.run(main())`;
 
         {activeTab === 'python' && <PythonCodeView />}
       </main>
+
+      {/* Quiet Attribution Footer */}
+      <footer className="border-t border-slate-800/80 bg-slate-950/80 px-6 py-4 mt-8">
+        <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
+          <div>
+            Ultrasonic Link · Open Source under Apache License 2.0
+          </div>
+          <div className="flex items-center gap-3">
+            <span>
+              Engineered by{' '}
+              <a
+                href="https://buruops.com"
+                target="_blank"
+                rel="noreferrer"
+                className="text-cyan-400 hover:text-cyan-300 font-medium transition-colors"
+              >
+                Buruops Intelligence Labs
+              </a>
+            </span>
+          </div>
+        </div>
+      </footer>
     </div>
   );
 }

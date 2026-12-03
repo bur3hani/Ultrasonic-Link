@@ -1,13 +1,18 @@
-"""Model Context Protocol (MCP) Server for Dual-Band Hybrid Acoustic Communication.
+"""Model Context Protocol (MCP) Server for Tri-Band Hybrid Acoustic Communication.
 
 Exposes ultrasonic M2M packet transmission, parallel 900 Hz human Morse alerts,
-and real-time acoustic inbox polling to MCP-compatible AI agents via FastMCP.
+<20 Hz Earth-Pulse off-grid synchronization & duty-cycle power management, and
+real-time acoustic inbox polling to MCP-compatible AI agents via FastMCP.
 
 Environment Variables:
-  ACOUSTIC_NODE_ID        : Local node ID 1..15 (default: 1)
-  ACOUSTIC_LOOPBACK       : "1" / "true" to run software echo/noise loopback (default: "0")
-  ACOUSTIC_INPUT_DEVICE   : Optional PortAudio microphone device index or substring
-  ACOUSTIC_OUTPUT_DEVICE  : Optional PortAudio speaker device index or substring
+  ACOUSTIC_NODE_ID           : Local node ID 1..15 (default: 1)
+  ACOUSTIC_LOOPBACK          : "1" / "true" for software echo/noise loopback (default: "0")
+  ACOUSTIC_INPUT_DEVICE      : Optional PortAudio microphone device index or substring
+  ACOUSTIC_OUTPUT_DEVICE     : Optional PortAudio speaker device index or substring
+  ACOUSTIC_OFFGRID_DUTY_CYCLE: "1" / "true" to start in Earth-pulse duty-cycled sleep (default: "0")
+  ACOUSTIC_EARTH_PULSE_MODE  : "schumann" (7.83 Hz) or "microbarom" (0.20 Hz) (default: "schumann")
+  ACOUSTIC_EARTH_PULSE_INPUT : "simulation" or "hardware" (default: "simulation")
+  ACOUSTIC_SENSOR_UDP_PORT   : UDP port for hardware <20 Hz sensor bridge (default: 9420)
 """
 
 from __future__ import annotations
@@ -39,6 +44,13 @@ def _parse_device_env(var_name: str) -> Optional[Union[int, str]]:
     return int(raw) if raw.isdigit() else raw
 
 
+def _parse_bool_env(var_name: str, default: bool = False) -> bool:
+    raw = os.getenv(var_name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
 _active_transceiver: Optional[AcousticTransceiver] = None
 
 
@@ -52,7 +64,13 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[ServerState]:
     """Start the background acoustic transceiver when MCP initializes and stop cleanly on exit."""
     global _active_transceiver
     node_id = int(os.getenv("ACOUSTIC_NODE_ID", "1"))
-    loopback = os.getenv("ACOUSTIC_LOOPBACK", "0").strip().lower() in ("1", "true", "yes")
+    loopback = _parse_bool_env("ACOUSTIC_LOOPBACK", default=False)
+    offgrid_duty = _parse_bool_env("ACOUSTIC_OFFGRID_DUTY_CYCLE", default=False)
+    pulse_mode = os.getenv("ACOUSTIC_EARTH_PULSE_MODE", "schumann").strip().lower()
+    pulse_input = os.getenv("ACOUSTIC_EARTH_PULSE_INPUT", "simulation").strip().lower()
+    sensor_port_raw = os.getenv("ACOUSTIC_SENSOR_UDP_PORT", "").strip()
+    sensor_port = int(sensor_port_raw) if sensor_port_raw.isdigit() else None
+
     input_dev = _parse_device_env("ACOUSTIC_INPUT_DEVICE")
     output_dev = _parse_device_env("ACOUSTIC_OUTPUT_DEVICE")
 
@@ -61,13 +79,19 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[ServerState]:
         input_device=input_dev,
         output_device=output_dev,
         loopback_mode=loopback,
+        offgrid_duty_cycle=offgrid_duty,
+        earth_pulse_mode=pulse_mode,
+        earth_pulse_input=pulse_input,
+        sensor_udp_port=sensor_port,
     )
     transceiver.start(loop=asyncio.get_running_loop())
     _active_transceiver = transceiver
     logger.info(
-        "MCP Acoustic Server online (node_id=%d, loopback=%s)",
+        "MCP Tri-Band Acoustic Server online (node_id=%d, loopback=%s, offgrid_duty=%s, pulse=%s)",
         node_id,
         loopback,
+        offgrid_duty,
+        pulse_mode,
     )
     try:
         yield ServerState(transceiver=transceiver)
@@ -77,7 +101,7 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[ServerState]:
 
 
 mcp = FastMCP(
-    "Dual-Band Acoustic Modem",
+    "Ultrasonic Link — Tri-Band Acoustic Modem",
     lifespan=app_lifespan,
 )
 
@@ -168,6 +192,40 @@ async def broadcast_human_morse(
 
 
 @mcp.tool()
+async def get_earth_pulse_sync_status(
+    ctx: Context = None,  # type: ignore[assignment]
+) -> Dict[str, object]:
+    """Return <20 Hz Earth-pulse PLL lock status, clock drift, ambient frequency, and listening window state."""
+    txrx = _get_transceiver(ctx)
+    return txrx.get_earth_pulse_sync_status()
+
+
+@mcp.tool()
+async def set_offgrid_duty_cycle(
+    enabled: bool,
+    wake_on_infrasound: bool = True,
+    ctx: Context = None,  # type: ignore[assignment]
+) -> Dict[str, object]:
+    """Toggle Earth-pulse-synchronized power-saving/listening mode for off-grid operation.
+
+    Args:
+        enabled: When True, sleeps the 48 kHz ultrasonic receiver between Earth-pulse windows.
+        wake_on_infrasound: When True, immediately wakes the ultrasonic RX on 12–16 Hz wake pings.
+    """
+    txrx = _get_transceiver(ctx)
+    status = txrx.set_offgrid_duty_cycle(
+        enabled=enabled,
+        wake_on_infrasound=wake_on_infrasound,
+    )
+    return {
+        "status": "updated",
+        "offgrid_duty_cycle": enabled,
+        "wake_on_infrasound": wake_on_infrasound,
+        "earth_pulse_sync": status,
+    }
+
+
+@mcp.tool()
 async def read_acoustic_inbox(
     limit: int = 20,
     clear_after_read: bool = False,
@@ -175,39 +233,54 @@ async def read_acoustic_inbox(
 ) -> Dict[str, object]:
     """Retrieve recently decoded, CRC-8 verified acoustic packets from nearby devices.
 
+    Each packet includes `rx_trigger` indicating whether it arrived during standard
+    continuous listening (`continuous`), a passive Earth-pulse clock window
+    (`earth_pulse_window`), or an intentional <20 Hz wake burst (`infrasound_beacon`).
+
     Args:
         limit: Maximum number of recent packets to return (default 20).
         clear_after_read: If True, flush returned packets from the inbox buffer.
     """
     txrx = _get_transceiver(ctx)
     packets = txrx.get_recent_packets(limit=limit, clear=clear_after_read)
+    trigger_counts: Dict[str, int] = {
+        "continuous": 0,
+        "earth_pulse_window": 0,
+        "infrasound_beacon": 0,
+    }
+    for pkt in packets:
+        trigger_counts[pkt.rx_trigger] = trigger_counts.get(pkt.rx_trigger, 0) + 1
+
     return {
         "node_id": txrx.node_id,
         "loopback_mode": txrx.loopback_mode,
+        "offgrid_duty_cycle": txrx.offgrid_duty_cycle,
         "packet_count": len(packets),
+        "rx_trigger_summary": trigger_counts,
         "packets": [pkt.to_dict() for pkt in packets],
     }
 
 
 # ---------------------------------------------------------------------------
-# MCP Resource (Live Snapshot of Recent Acoustic Inbox)
+# MCP Resource (Live Snapshot of Recent Acoustic Inbox & Earth-Pulse Sync)
 # ---------------------------------------------------------------------------
 
 
 @mcp.resource("acoustic://inbox/recent")
 def acoustic_inbox_resource() -> str:
-    """Read-only JSON resource returning the live buffered acoustic inbox."""
+    """Read-only JSON resource returning the live buffered acoustic inbox and Earth-pulse sync."""
     if _active_transceiver is None:
         return json.dumps({"status": "initializing", "packets": []}, indent=2)
     packets = _active_transceiver.get_recent_packets(limit=20, clear=False)
     return json.dumps(
         {
-            "protocol": "Dual-Band Hybrid Acoustic Protocol",
+            "protocol": "Tri-Band Hybrid Off-Grid Acoustic Protocol",
             "node_id": _active_transceiver.node_id,
             "sample_rate_hz": 48000,
             "ultrasonic_hop_hz": [18400, 18800, 19200, 19600],
             "human_morse_hz": 900,
             "human_morse_wpm": 18,
+            "earth_pulse_sync": _active_transceiver.get_earth_pulse_sync_status(),
             "packet_count": len(packets),
             "packets": [pkt.to_dict() for pkt in packets],
         },

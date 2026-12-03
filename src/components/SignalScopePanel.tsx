@@ -192,9 +192,9 @@ export const SignalScopePanel: React.FC<SignalScopePanelProps> = ({
       : null;
 
   return (
-    <div className="bg-[#0F141E] border border-slate-800 rounded-md p-4">
+    <div className="bg-slate-900/90 border border-slate-800/80 rounded-2xl p-5 shadow-xl backdrop-blur-md">
       <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-        <div className="flex items-center gap-1 p-1 bg-[#07090E] border border-slate-800 rounded-md">
+        <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-xl">
           <button
             type="button"
             onClick={() => setTab('goertzel')}

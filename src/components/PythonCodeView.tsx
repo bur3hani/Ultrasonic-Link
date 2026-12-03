@@ -25,19 +25,19 @@ export const PythonCodeView: React.FC = () => {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800 pb-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-100">
-            Production Python Prototype Modules
+          <h1 className="text-2xl font-bold tracking-tight text-white">
+            Production Python Tri-Band Modules
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Complete, runnable Python source with zero stubs: DSP modem, hardware sounddevice
-            transceiver, FastMCP server, and requirements manifest.
+            Complete, zero-stub Python source: ultrasonic modem, &lt;20 Hz Earth-Pulse PLL,
+            duty-cycled transceiver, FastMCP server, and requirements manifest.
           </p>
         </div>
 
         <button
           type="button"
           onClick={downloadAllAsSetupScript}
-          className="flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded transition-colors whitespace-nowrap shrink-0"
+          className="flex items-center gap-2 px-4 py-2.5 text-xs font-bold bg-gradient-to-r from-cyan-500 via-teal-400 to-amber-400 hover:opacity-95 text-slate-950 rounded-xl shadow-lg shadow-cyan-500/20 transition-all whitespace-nowrap shrink-0"
         >
           <Download className="w-3.5 h-3.5" />
           <span>Download All Bundle (.sh)</span>
@@ -46,63 +46,61 @@ export const PythonCodeView: React.FC = () => {
 
       {/* Quickstart Setup Commands */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div className="bg-[#0F141E] border border-slate-800 rounded-md p-4">
+        <div className="bg-slate-900/90 border border-slate-800/80 rounded-2xl p-4 shadow-lg">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-semibold text-slate-200">
+            <span className="text-xs font-bold text-slate-200">
               01. Install Dependencies
             </span>
             <Terminal className="w-3.5 h-3.5 text-slate-500" />
           </div>
-          <pre className="bg-[#07090E] border border-slate-800 rounded p-2.5 text-[11px] font-mono text-cyan-300 overflow-x-auto">
+          <pre className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-[11px] font-mono text-cyan-300 overflow-x-auto">
 {`python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt`}
           </pre>
         </div>
 
-        <div className="bg-[#0F141E] border border-slate-800 rounded-md p-4">
+        <div className="bg-slate-900/90 border border-slate-800/80 rounded-2xl p-4 shadow-lg">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-semibold text-slate-200">
-              02. Run Echo &amp; Noise Loopback
+            <span className="text-xs font-bold text-slate-200">
+              02. Run Loopback &amp; Earth-Pulse Sim
             </span>
             <Terminal className="w-3.5 h-3.5 text-slate-500" />
           </div>
-          <pre className="bg-[#07090E] border border-slate-800 rounded p-2.5 text-[11px] font-mono text-emerald-300 overflow-x-auto">
-{`python acoustic_modem.py \\
-  --echo-ms 12.5 --echo-gain 0.42 \\
-  --snr-db 10.0`}
+          <pre className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-[11px] font-mono text-emerald-300 overflow-x-auto">
+{`python acoustic_modem.py --earth-pulse-sim \\
+  --pulse-mode schumann --snr-db 10.0`}
           </pre>
         </div>
 
-        <div className="bg-[#0F141E] border border-slate-800 rounded-md p-4">
+        <div className="bg-slate-900/90 border border-slate-800/80 rounded-2xl p-4 shadow-lg">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-semibold text-slate-200">
-              03. Launch FastMCP Server
+            <span className="text-xs font-bold text-slate-200">
+              03. Launch Off-Grid FastMCP Server
             </span>
             <Terminal className="w-3.5 h-3.5 text-slate-500" />
           </div>
-          <pre className="bg-[#07090E] border border-slate-800 rounded p-2.5 text-[11px] font-mono text-amber-300 overflow-x-auto">
-{`# Hardware mic/speaker mode:
-ACOUSTIC_NODE_ID=1 python mcp_server.py
-# Or single-PC loopback mode:
-ACOUSTIC_LOOPBACK=1 python mcp_server.py`}
+          <pre className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-[11px] font-mono text-amber-300 overflow-x-auto">
+{`ACOUSTIC_LOOPBACK=1 \\
+ACOUSTIC_OFFGRID_DUTY_CYCLE=1 \\
+python mcp_server.py`}
           </pre>
         </div>
       </div>
 
       {/* File Tabs & Code Viewer */}
-      <div className="bg-[#0F141E] border border-slate-800 rounded-md overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-800 bg-[#0B0F17]">
-          <div className="flex items-center gap-1 overflow-x-auto">
+      <div className="bg-slate-900/90 border border-slate-800/80 rounded-2xl overflow-hidden shadow-xl">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-slate-800 bg-slate-950/60">
+          <div className="flex items-center gap-1.5 overflow-x-auto">
             {PYTHON_SOURCE_FILES.map((file) => (
               <button
                 key={file.id}
                 type="button"
                 onClick={() => setActiveId(file.id)}
-                className={`px-3 py-1.5 text-xs font-mono rounded whitespace-nowrap shrink-0 transition-colors ${
+                className={`px-3 py-1.5 text-xs font-mono rounded-lg whitespace-nowrap shrink-0 transition-colors ${
                   activeId === file.id
-                    ? 'bg-slate-800 text-cyan-300 font-medium'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-500/40 font-semibold'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
                 }`}
               >
                 {file.filename}
@@ -117,7 +115,7 @@ ACOUSTIC_LOOPBACK=1 python mcp_server.py`}
             <button
               type="button"
               onClick={() => handleCopy(activeFile.id, activeFile.content)}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded transition-colors whitespace-nowrap"
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg transition-colors whitespace-nowrap"
             >
               {copiedId === activeFile.id ? (
                 <>
@@ -134,7 +132,7 @@ ACOUSTIC_LOOPBACK=1 python mcp_server.py`}
             <button
               type="button"
               onClick={() => downloadTextFile(activeFile.filename, activeFile.content)}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded transition-colors whitespace-nowrap"
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg transition-colors whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Save File</span>
@@ -142,11 +140,11 @@ ACOUSTIC_LOOPBACK=1 python mcp_server.py`}
           </div>
         </div>
 
-        <div className="px-4 py-2 border-b border-slate-800/80 text-xs text-slate-400 bg-[#0F141E]">
+        <div className="px-4 py-2.5 border-b border-slate-800/80 text-xs text-slate-400 bg-slate-900/80">
           {activeFile.role}
         </div>
 
-        <div className="overflow-auto max-h-[620px] bg-[#07090E] p-4">
+        <div className="overflow-auto max-h-[620px] bg-slate-950 p-4">
           <table className="w-full border-collapse font-mono text-xs leading-relaxed">
             <tbody>
               {lines.map((line, i) => (

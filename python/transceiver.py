@@ -1,12 +1,19 @@
-"""Hardware Audio I/O Transceiver for Dual-Band Hybrid Acoustic Communication.
+"""Hardware Audio I/O Transceiver for Tri-Band Hybrid Acoustic Communication.
 
-Provides non-blocking full/half-duplex acoustic transmission and continuous
+Provides non-blocking acoustic transmission and continuous or duty-cycled
 background microphone demodulation using `sounddevice`, pushing validated
 packets into both an `asyncio.Queue` and a bounded thread-safe inbox.
 
-Supports a software loopback mode (`loopback_mode=True`) that routes outgoing
-waveforms through the realistic room-echo + AWGN channel simulator so the full
-transceiver and MCP server can be tested on a single machine without hardware.
+Off-Grid Duty-Cycled Listening Mode:
+  When `offgrid_duty_cycle=True`, the high-sample-rate (48,000 Hz) ultrasonic
+  receiver stays asleep to conserve CPU and ADC power until `EarthPulseSync`
+  either:
+    1. Hits an agreed passive Earth-pulse clock window (0.20 Hz microbarom or
+       7.83 Hz Schumann resonance), OR
+    2. Detects a long-range sub-20 Hz infrasound wake-up beacon (12–16 Hz).
+  Once triggered, the 48 kHz ultrasonic receiver wakes for the listening window,
+  captures incoming 4-MFSK frames (including Mode 00 SYNC_BEACON handoffs),
+  tags them with the active `rx_trigger` source, and returns to sleep.
 """
 
 from __future__ import annotations
@@ -30,12 +37,20 @@ from acoustic_modem import (
     PacketPriority,
     simulate_acoustic_channel,
 )
+from earth_pulse_sync import (
+    EarthPulseMode,
+    EarthPulseSync,
+    HardwareSensorBridge,
+    HardwareTransport,
+    SensorInputMode,
+    WakeTriggerEvent,
+)
 
 logger = logging.getLogger("acoustic.transceiver")
 
 
 class AcousticTransceiver:
-    """Thread-safe hardware audio transceiver with continuous RX demodulation."""
+    """Thread-safe hardware audio transceiver with optional Earth-Pulse duty cycling."""
 
     def __init__(
         self,
@@ -51,6 +66,14 @@ class AcousticTransceiver:
         loopback_echo_ms: float = 12.5,
         loopback_echo_gain: float = 0.40,
         loopback_snr_db: float = 12.0,
+        # Tri-Band / Off-Grid Earth-Pulse Synchronization options
+        offgrid_duty_cycle: bool = False,
+        wake_on_infrasound: bool = True,
+        earth_pulse_mode: Union[EarthPulseMode, str] = EarthPulseMode.SCHUMANN,
+        earth_pulse_input: Union[SensorInputMode, str] = SensorInputMode.SIMULATION,
+        listen_window_s: float = 3.0,
+        sensor_udp_port: Optional[int] = None,
+        hardware_bridge: Optional[HardwareSensorBridge] = None,
     ) -> None:
         if not (0 <= node_id <= 15):
             raise ValueError(f"node_id must be in range 0..15, got {node_id}")
@@ -70,7 +93,42 @@ class AcousticTransceiver:
 
         self.modem = AcousticModem(sample_rate=sample_rate)
 
-        # Thread-safe audio ring buffer for incoming microphone samples
+        # Off-Grid Duty Cycle & Earth-Pulse Synchronization Layer
+        self._duty_lock = threading.Lock()
+        self.offgrid_duty_cycle = offgrid_duty_cycle
+        self.wake_on_infrasound = wake_on_infrasound
+        self.listen_window_s = listen_window_s
+        self._ultrasonic_rx_awake = not offgrid_duty_cycle
+        self._active_rx_trigger: str = "continuous" if not offgrid_duty_cycle else "sleep"
+        self._active_sync_epoch: Optional[int] = None
+
+        pulse_mode_enum = (
+            earth_pulse_mode
+            if isinstance(earth_pulse_mode, EarthPulseMode)
+            else EarthPulseMode(earth_pulse_mode)
+        )
+        input_mode_enum = (
+            earth_pulse_input
+            if isinstance(earth_pulse_input, SensorInputMode)
+            else SensorInputMode(earth_pulse_input)
+        )
+
+        if hardware_bridge is None and input_mode_enum == SensorInputMode.HARDWARE:
+            hardware_bridge = HardwareSensorBridge(
+                transport=HardwareTransport.UDP,
+                udp_port=sensor_udp_port or 9420,
+            )
+
+        self.earth_pulse = EarthPulseSync(
+            pulse_mode=pulse_mode_enum,
+            input_mode=input_mode_enum,
+            wake_on_infrasound=wake_on_infrasound,
+            window_duration_s=listen_window_s,
+            hardware_bridge=hardware_bridge,
+            on_wake=self._handle_earth_pulse_wake,
+        )
+
+        # Thread-safe audio ring buffer for incoming 48 kHz microphone samples
         self._ring_lock = threading.Lock()
         self._ring_buffer = np.zeros(self.window_samples, dtype=np.float32)
         self._new_samples_since_scan = 0
@@ -90,6 +148,7 @@ class AcousticTransceiver:
         self.packet_queue: Optional[asyncio.Queue[AcousticPacket]] = None
 
         # Background RX stream & worker thread state
+        self._stream_lock = threading.Lock()
         self._input_stream: Optional[sd.InputStream] = None
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
@@ -100,7 +159,7 @@ class AcousticTransceiver:
     # -----------------------------------------------------------------------
 
     def start(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
-        """Start background microphone capture and continuous DSP demodulation."""
+        """Start Earth-pulse sync layer and 48 kHz ultrasonic receiver (or duty-cycled sleep)."""
         if self._running:
             return
 
@@ -110,27 +169,18 @@ class AcousticTransceiver:
 
         self._stop_event.clear()
 
-        if not self.loopback_mode:
-            self._input_stream = sd.InputStream(
-                samplerate=self.sample_rate,
-                channels=1,
-                dtype="float32",
-                blocksize=2048,
-                device=self.input_device,
-                callback=self._audio_input_callback,
-            )
-            self._input_stream.start()
-            logger.info(
-                "Microphone RX stream started at %d Hz (node_id=%d, device=%s)",
-                self.sample_rate,
-                self.node_id,
-                self.input_device if self.input_device is not None else "default",
-            )
+        # Start the ultra-low-power <20 Hz Earth-pulse synchronization layer
+        self.earth_pulse.start(loop=loop)
+
+        if not self.offgrid_duty_cycle:
+            self._open_ultrasonic_stream()
         else:
+            with self._duty_lock:
+                self._ultrasonic_rx_awake = False
+                self._active_rx_trigger = "sleep"
             logger.info(
-                "Transceiver started in software loopback mode (echo=%.1f ms, snr=%.1f dB)",
-                self.loopback_echo_ms,
-                self.loopback_snr_db,
+                "Transceiver started in OFF-GRID DUTY-CYCLE mode "
+                "(48 kHz ultrasonic RX sleeping until Earth-pulse window or infrasound wake)"
             )
 
         self._worker_thread = threading.Thread(
@@ -142,17 +192,13 @@ class AcousticTransceiver:
         self._running = True
 
     def stop(self) -> None:
-        """Stop microphone capture and cleanly join background DSP worker thread."""
+        """Stop Earth-pulse sync, microphone capture, and background DSP worker."""
         if not self._running:
             return
 
         self._stop_event.set()
-        if self._input_stream is not None:
-            try:
-                self._input_stream.stop()
-                self._input_stream.close()
-            finally:
-                self._input_stream = None
+        self.earth_pulse.stop()
+        self._close_ultrasonic_stream()
 
         if self._worker_thread is not None:
             self._worker_thread.join(timeout=2.0)
@@ -160,6 +206,104 @@ class AcousticTransceiver:
 
         self._running = False
         logger.info("AcousticTransceiver stopped")
+
+    # -----------------------------------------------------------------------
+    # Off-Grid Duty-Cycle & Ultrasonic Stream Power Control
+    # -----------------------------------------------------------------------
+
+    def _open_ultrasonic_stream(self) -> None:
+        """Wake the 48,000 Hz microphone input stream (or enable loopback RX capture)."""
+        with self._stream_lock:
+            if not self.loopback_mode and self._input_stream is None:
+                self._input_stream = sd.InputStream(
+                    samplerate=self.sample_rate,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=2048,
+                    device=self.input_device,
+                    callback=self._audio_input_callback,
+                )
+                self._input_stream.start()
+                logger.info(
+                    "48 kHz ultrasonic RX stream AWAKE (node_id=%d, device=%s)",
+                    self.node_id,
+                    self.input_device if self.input_device is not None else "default",
+                )
+            with self._duty_lock:
+                self._ultrasonic_rx_awake = True
+
+    def _close_ultrasonic_stream(self) -> None:
+        """Sleep the 48,000 Hz microphone input stream to save off-grid power."""
+        with self._stream_lock:
+            if self._input_stream is not None:
+                try:
+                    self._input_stream.stop()
+                    self._input_stream.close()
+                finally:
+                    self._input_stream = None
+                logger.info("48 kHz ultrasonic RX stream SLEEPING (off-grid duty cycle)")
+            with self._duty_lock:
+                self._ultrasonic_rx_awake = False
+
+    def _handle_earth_pulse_wake(self, event: WakeTriggerEvent) -> None:
+        """Callback invoked by EarthPulseSync whenever a window or infrasound beacon fires."""
+        if not self.offgrid_duty_cycle:
+            return
+        with self._duty_lock:
+            self._active_rx_trigger = event.source
+            self._active_sync_epoch = event.sync_epoch
+        self._open_ultrasonic_stream()
+
+    def set_offgrid_duty_cycle(
+        self,
+        enabled: bool,
+        wake_on_infrasound: bool = True,
+    ) -> Dict[str, object]:
+        """Toggle Earth-pulse-synchronized power-saving/listening mode at runtime."""
+        with self._duty_lock:
+            self.offgrid_duty_cycle = enabled
+            self.wake_on_infrasound = wake_on_infrasound
+            self.earth_pulse.wake_on_infrasound = wake_on_infrasound
+
+        if enabled:
+            window_open, source, epoch = self.earth_pulse.is_listening_window_open()
+            if window_open:
+                with self._duty_lock:
+                    self._active_rx_trigger = source
+                    self._active_sync_epoch = epoch
+                self._open_ultrasonic_stream()
+            else:
+                with self._duty_lock:
+                    self._active_rx_trigger = "sleep"
+                self._close_ultrasonic_stream()
+        else:
+            with self._duty_lock:
+                self._active_rx_trigger = "continuous"
+                self._active_sync_epoch = None
+            if self._running:
+                self._open_ultrasonic_stream()
+
+        return self.get_earth_pulse_sync_status()
+
+    def get_earth_pulse_sync_status(self) -> Dict[str, object]:
+        """Return combined Earth-pulse PLL telemetry and 48 kHz ultrasonic power state."""
+        ep = self.earth_pulse.get_status().to_dict()
+        with self._duty_lock:
+            ep["offgrid_duty_cycle"] = self.offgrid_duty_cycle
+            ep["wake_on_infrasound"] = self.wake_on_infrasound
+            ep["ultrasonic_rx_state"] = "awake" if self._ultrasonic_rx_awake else "sleeping"
+            ep["rx_listening_mode"] = (
+                self._active_rx_trigger if self.offgrid_duty_cycle else "continuous"
+            )
+        return ep
+
+    def inject_simulated_infrasound_beacon(
+        self,
+        freq_hz: Optional[float] = None,
+        duration_s: float = 1.5,
+    ) -> None:
+        """Inject a simulated <20 Hz wake-up burst into EarthPulseSync (simulation mode)."""
+        self.earth_pulse.inject_wake_beacon(freq_hz=freq_hz, duration_s=duration_s)
 
     # -----------------------------------------------------------------------
     # Internal RX Audio Capture & Background Demodulation
@@ -197,9 +341,30 @@ class AcousticTransceiver:
         self._append_rx_samples(indata[:, 0])
 
     def _demodulation_loop(self) -> None:
-        """Periodically scan sliding RX ring buffer for valid ultrasonic frames."""
+        """Periodically scan sliding RX ring buffer when the 48 kHz receiver is awake."""
         min_new_samples = int(self.sample_rate * 0.15)
         while not self._stop_event.wait(self.scan_interval_s):
+            # In off-grid duty-cycle mode, enforce sleep/wake listening windows
+            if self.offgrid_duty_cycle:
+                window_open, source, epoch = self.earth_pulse.is_listening_window_open()
+                if not window_open:
+                    if self._ultrasonic_rx_awake:
+                        with self._duty_lock:
+                            self._active_rx_trigger = "sleep"
+                        self._close_ultrasonic_stream()
+                    continue
+                else:
+                    if not self._ultrasonic_rx_awake:
+                        with self._duty_lock:
+                            self._active_rx_trigger = source
+                            self._active_sync_epoch = epoch
+                        self._open_ultrasonic_stream()
+                    rx_trigger = source
+                    sync_epoch: Optional[int] = epoch
+            else:
+                rx_trigger = "continuous"
+                sync_epoch = None
+
             with self._ring_lock:
                 if self._new_samples_since_scan < min_new_samples:
                     continue
@@ -210,6 +375,8 @@ class AcousticTransceiver:
                 packets = self.modem.demodulate_buffer(
                     snapshot,
                     target_filter=None if self.loopback_mode else self.node_id,
+                    rx_trigger=rx_trigger,
+                    sync_epoch=sync_epoch,
                 )
             except Exception:
                 logger.exception("Error during background acoustic demodulation")
@@ -224,7 +391,6 @@ class AcousticTransceiver:
         signature = (int(packet.mode), packet.target_id, packet.payload, packet.crc8)
 
         with self._inbox_lock:
-            # Prune expired signatures
             expired = [k for k, ts in self._dedup_cache.items() if now - ts > self._dedup_window_s]
             for k in expired:
                 del self._dedup_cache[k]
@@ -239,10 +405,11 @@ class AcousticTransceiver:
             self._loop.call_soon_threadsafe(self._push_async_queue, packet)
 
         logger.info(
-            "RX AcousticPacket: mode=%s target=%d payload=%r crc=0x%02X snr=%.1fdB",
+            "RX AcousticPacket: mode=%s target=%d payload=%r trigger=%s crc=0x%02X snr=%.1fdB",
             packet.mode.name,
             packet.target_id,
             packet.payload,
+            packet.rx_trigger,
             packet.crc8,
             packet.snr_db,
         )
@@ -282,7 +449,9 @@ class AcousticTransceiver:
                     if pkt is not None:
                         self._enqueue_if_unique(pkt)
                 else:
-                    self._append_rx_samples(simulated_rx)
+                    # Only buffer incoming ultrasonic loopback if RX is awake
+                    if not self.offgrid_duty_cycle or self._ultrasonic_rx_awake:
+                        self._append_rx_samples(simulated_rx)
                 return
 
             # Mute RX microphone while transmitting + room echo decay holdoff
@@ -311,6 +480,22 @@ class AcousticTransceiver:
             priority=priority,
         )
         await asyncio.to_thread(self._play_waveform_blocking, frame, mode)
+        return frame
+
+    async def transmit_wake_handoff(
+        self,
+        target_id: int = 0,
+        next_burst_ms: int = 120,
+    ) -> EncodedFrame:
+        """Transmit a Mode 00 SYNC_BEACON / WAKE_HANDOFF frame confirming Earth-pulse lock."""
+        ep_status = self.earth_pulse.get_status()
+        frame = self.modem.encode_wake_handoff(
+            target_id=target_id,
+            sync_epoch=ep_status.sync_epoch,
+            drift_ppm=ep_status.clock_drift_ppm,
+            next_burst_ms=next_burst_ms,
+        )
+        await asyncio.to_thread(self._play_waveform_blocking, frame, PacketMode.SYNC_BEACON)
         return frame
 
     async def transmit_human_morse(self, message: str) -> EncodedFrame:
@@ -369,12 +554,21 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     async def _demo() -> None:
-        txrx = AcousticTransceiver(node_id=1, loopback_mode=True)
+        txrx = AcousticTransceiver(
+            node_id=1,
+            loopback_mode=True,
+            offgrid_duty_cycle=True,
+            earth_pulse_mode=EarthPulseMode.SCHUMANN,
+        )
         txrx.start(loop=asyncio.get_running_loop())
         try:
-            await txrx.transmit_packet(target_id=1, command='{"ACT":"UNLOCK"}', human_alert=False)
+            # Trigger an infrasound wake-up beacon so the 48 kHz ultrasonic receiver wakes
+            txrx.inject_simulated_infrasound_beacon()
+            await asyncio.sleep(1.4)
+            print("Earth-Pulse Status:", txrx.get_earth_pulse_sync_status())
+            await txrx.transmit_wake_handoff(target_id=1)
             pkt = await txrx.wait_for_packet(timeout=3.0)
-            print("Received via async queue:", pkt.to_dict() if pkt else None)
+            print("Received after infrasound wake:", pkt.to_dict() if pkt else None)
         finally:
             txrx.stop()
 

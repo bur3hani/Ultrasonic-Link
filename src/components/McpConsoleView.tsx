@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Copy, Check, Send, Radio, Inbox, Trash2, Volume2 } from 'lucide-react';
+import { Copy, Check, Send, Radio, Inbox, Trash2, Volume2, Waves, Power } from 'lucide-react';
 import {
   ChannelParams,
   DecodedPacket,
@@ -9,6 +9,7 @@ import {
   PRIORITY_LABELS,
   runLoopbackSimulation,
 } from '../dsp/acousticModem';
+import { EarthPulseSimResult } from '../dsp/earthPulseSync';
 import { webAudioEngine } from '../dsp/webAudioEngine';
 
 interface McpConsoleViewProps {
@@ -16,6 +17,10 @@ interface McpConsoleViewProps {
   onPacketReceived: (pkt: DecodedPacket) => void;
   onClearInbox: () => void;
   channelParams: ChannelParams;
+  offgridDutyCycle: boolean;
+  wakeOnInfrasound: boolean;
+  onToggleDutyCycle: (enabled: boolean, wakeOnInfrasound: boolean) => void;
+  earthPulseSim: EarthPulseSimResult;
 }
 
 interface RpcTrace {
@@ -26,14 +31,17 @@ interface RpcTrace {
   response: Record<string, unknown>;
 }
 
-const CLAUDE_CONFIG_SNIPPET = `{
+const MCP_CLIENT_CONFIG = `{
   "mcpServers": {
-    "dual-band-acoustic-modem": {
+    "ultrasonic-link": {
       "command": "python3",
-      "args": ["/absolute/path/to/mcp_server.py"],
+      "args": ["/absolute/path/to/python/mcp_server.py"],
       "env": {
         "ACOUSTIC_NODE_ID": "1",
-        "ACOUSTIC_LOOPBACK": "0"
+        "ACOUSTIC_LOOPBACK": "0",
+        "ACOUSTIC_OFFGRID_DUTY_CYCLE": "1",
+        "ACOUSTIC_EARTH_PULSE_MODE": "schumann",
+        "ACOUSTIC_EARTH_PULSE_INPUT": "simulation"
       }
     }
   }
@@ -44,6 +52,10 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
   onPacketReceived,
   onClearInbox,
   channelParams,
+  offgridDutyCycle,
+  wakeOnInfrasound,
+  onToggleDutyCycle,
+  earthPulseSim,
 }) => {
   const [targetId, setTargetId] = useState<number>(3);
   const [command, setCommand] = useState<string>('{"CMD":"SYNC","NODE":3}');
@@ -72,6 +84,24 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
     ]);
   };
 
+  const buildEarthPulsePayload = (dutyEnabled: boolean, wakeInfra: boolean) => ({
+    input_mode: 'simulation',
+    pulse_mode: earthPulseSim.pulseMode,
+    target_freq_hz: earthPulseSim.targetFreqHz,
+    detected_freq_hz: Number(earthPulseSim.detectedFreqHz.toFixed(4)),
+    phase_locked: earthPulseSim.phaseLocked,
+    lock_confidence: Number(earthPulseSim.lockConfidence.toFixed(4)),
+    clock_drift_ppm: Number(earthPulseSim.clockDriftPpm.toFixed(1)),
+    ambient_snr_db: Number(earthPulseSim.ambientSnrDb.toFixed(2)),
+    beacon_freq_hz: earthPulseSim.beaconFreqHz,
+    beacon_snr_db: Number(earthPulseSim.beaconPeakSnrDb.toFixed(2)),
+    offgrid_duty_cycle: dutyEnabled,
+    wake_on_infrasound: wakeInfra,
+    ultrasonic_rx_state: dutyEnabled ? 'duty_cycled_sleep' : 'awake',
+    window_active: earthPulseSim.wakeEvents.length > 0,
+    sync_epoch: earthPulseSim.syncEpoch,
+  });
+
   const handleSendMachinePacket = async () => {
     if (!command.trim()) return;
     const mode = humanAlert ? PacketMode.HUMAN_ALERT_M2M : PacketMode.SILENT_M2M;
@@ -85,7 +115,12 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
     }
 
     if (sim.decodedPacket && sim.decodedPacket.crcValid) {
-      onPacketReceived(sim.decodedPacket);
+      const tagged: DecodedPacket = {
+        ...sim.decodedPacket,
+        rxTrigger: offgridDutyCycle ? 'earth_pulse_window' : 'continuous',
+        syncEpoch: offgridDutyCycle ? earthPulseSim.syncEpoch : null,
+      };
+      onPacketReceived(tagged);
     }
 
     pushTrace(
@@ -144,17 +179,49 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
     );
   };
 
+  const handleGetEarthPulseStatus = () => {
+    pushTrace(
+      'get_earth_pulse_sync_status',
+      {},
+      buildEarthPulsePayload(offgridDutyCycle, wakeOnInfrasound)
+    );
+  };
+
+  const handleSetDutyCycle = (enabled: boolean, wakeInfra: boolean) => {
+    onToggleDutyCycle(enabled, wakeInfra);
+    pushTrace(
+      'set_offgrid_duty_cycle',
+      { enabled, wake_on_infrasound: wakeInfra },
+      {
+        status: 'updated',
+        offgrid_duty_cycle: enabled,
+        wake_on_infrasound: wakeInfra,
+        earth_pulse_sync: buildEarthPulsePayload(enabled, wakeInfra),
+      }
+    );
+  };
+
   const handleReadInbox = (clearAfterRead: boolean) => {
-    const snapshot = inbox.slice(0, 20).map((pkt) => ({
-      mode: MODE_LABELS[pkt.mode],
-      target_id: pkt.targetId,
-      priority: PRIORITY_LABELS[pkt.priority],
-      payload: pkt.payload,
-      crc8: `0x${pkt.crc8.toString(16).toUpperCase().padStart(2, '0')}`,
-      crc_valid: pkt.crcValid,
-      snr_db: Number(pkt.snrDb.toFixed(2)),
-      band: pkt.band,
-    }));
+    const triggerSummary = {
+      continuous: 0,
+      earth_pulse_window: 0,
+      infrasound_beacon: 0,
+    };
+    const snapshot = inbox.slice(0, 20).map((pkt) => {
+      triggerSummary[pkt.rxTrigger] = (triggerSummary[pkt.rxTrigger] ?? 0) + 1;
+      return {
+        mode: MODE_LABELS[pkt.mode],
+        target_id: pkt.targetId,
+        priority: PRIORITY_LABELS[pkt.priority],
+        payload: pkt.payload,
+        crc8: `0x${pkt.crc8.toString(16).toUpperCase().padStart(2, '0')}`,
+        crc_valid: pkt.crcValid,
+        snr_db: Number(pkt.snrDb.toFixed(2)),
+        band: pkt.band,
+        rx_trigger: pkt.rxTrigger,
+        sync_epoch: pkt.syncEpoch,
+      };
+    });
     if (clearAfterRead) {
       onClearInbox();
     }
@@ -163,14 +230,16 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
       { limit: 20, clear_after_read: clearAfterRead },
       {
         node_id: 1,
+        offgrid_duty_cycle: offgridDutyCycle,
         packet_count: snapshot.length,
+        rx_trigger_summary: triggerSummary,
         packets: snapshot,
       }
     );
   };
 
   const copyConfig = async () => {
-    await navigator.clipboard.writeText(CLAUDE_CONFIG_SNIPPET);
+    await navigator.clipboard.writeText(MCP_CLIENT_CONFIG);
     setCopiedConfig(true);
     setTimeout(() => setCopiedConfig(false), 1800);
   };
@@ -179,15 +248,15 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800 pb-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-100">
-            MCP Server Tool Simulator & Acoustic Inbox
+          <h1 className="text-2xl font-bold tracking-tight text-white">
+            MCP Server Tool Simulator &amp; Tri-Band Inbox
           </h1>
           <p className="text-sm text-slate-400 mt-1">
-            Execute FastMCP tool calls directly through the live 48 kHz echo/noise loopback modem
-            and inspect JSON-RPC payloads.
+            Execute FastMCP tool calls directly through the live 48 kHz + &lt;20 Hz Earth-Pulse
+            modem and inspect JSON-RPC request/response payloads.
           </p>
         </div>
-        <label className="flex items-center gap-2.5 text-xs font-medium text-slate-300 cursor-pointer select-none bg-[#0F141E] border border-slate-800 px-3 py-2 rounded-md">
+        <label className="flex items-center gap-2.5 text-xs font-medium text-slate-300 cursor-pointer select-none bg-slate-900 border border-slate-800 px-3.5 py-2 rounded-xl">
           <input
             type="checkbox"
             checked={playOnSend}
@@ -199,10 +268,10 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
         </label>
       </div>
 
-      {/* Interactive MCP Tool Cards */}
+      {/* Interactive MCP Tool Cards — Row 1 (Acoustic TX & Inbox) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
         {/* Tool 1: send_machine_packet */}
-        <div className="lg:col-span-5 bg-[#0F141E] border border-slate-800 rounded-md p-5 flex flex-col justify-between">
+        <div className="lg:col-span-5 bg-slate-900/90 border border-slate-800/80 rounded-2xl p-5 flex flex-col justify-between shadow-lg">
           <div>
             <div className="flex items-center justify-between mb-1">
               <h2 className="text-sm font-mono font-semibold text-cyan-300">
@@ -229,7 +298,7 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
                     onChange={(e) =>
                       setTargetId(Math.max(0, Math.min(15, Number(e.target.value) || 0)))
                     }
-                    className="w-full bg-[#07090E] border border-slate-700 rounded px-3 py-2 text-xs font-mono tabular-nums text-slate-100 focus:outline-none focus:border-cyan-500"
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono tabular-nums text-slate-100 focus:outline-none focus:border-cyan-500"
                   />
                 </div>
                 <div>
@@ -237,7 +306,7 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
                   <select
                     value={priority}
                     onChange={(e) => setPriority(Number(e.target.value) as PacketPriority)}
-                    className="w-full bg-[#07090E] border border-slate-700 rounded px-2.5 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
                   >
                     <option value={PacketPriority.LOW}>0 · Low</option>
                     <option value={PacketPriority.NORMAL}>1 · Normal</option>
@@ -253,7 +322,7 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
                   type="text"
                   value={command}
                   onChange={(e) => setCommand(e.target.value)}
-                  className="w-full bg-[#07090E] border border-slate-700 rounded px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
                 />
               </div>
 
@@ -272,7 +341,7 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
           <button
             type="button"
             onClick={handleSendMachinePacket}
-            className="mt-5 w-full flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-slate-950 rounded transition-colors whitespace-nowrap"
+            className="mt-5 w-full flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold bg-gradient-to-r from-cyan-500 to-teal-400 hover:opacity-95 text-slate-950 rounded-xl transition-all whitespace-nowrap"
           >
             <Send className="w-3.5 h-3.5" />
             <span>Invoke send_machine_packet</span>
@@ -280,7 +349,7 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
         </div>
 
         {/* Tool 2: broadcast_human_morse */}
-        <div className="lg:col-span-4 bg-[#0F141E] border border-slate-800 rounded-md p-5 flex flex-col justify-between">
+        <div className="lg:col-span-4 bg-slate-900/90 border border-slate-800/80 rounded-2xl p-5 flex flex-col justify-between shadow-lg">
           <div>
             <div className="flex items-center justify-between mb-1">
               <h2 className="text-sm font-mono font-semibold text-amber-300">
@@ -299,7 +368,7 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
                 rows={4}
                 value={morseMessage}
                 onChange={(e) => setMorseMessage(e.target.value)}
-                className="w-full bg-[#07090E] border border-slate-700 rounded px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-amber-500 resize-none"
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-amber-500 resize-none"
               />
             </div>
           </div>
@@ -307,7 +376,7 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
           <button
             type="button"
             onClick={handleBroadcastMorse}
-            className="mt-5 w-full flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded transition-colors whitespace-nowrap"
+            className="mt-5 w-full flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold bg-amber-400 hover:bg-amber-300 text-slate-950 rounded-xl transition-all whitespace-nowrap"
           >
             <Radio className="w-3.5 h-3.5" />
             <span>Invoke broadcast_human_morse</span>
@@ -315,7 +384,7 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
         </div>
 
         {/* Tool 3: read_acoustic_inbox */}
-        <div className="lg:col-span-3 bg-[#0F141E] border border-slate-800 rounded-md p-5 flex flex-col justify-between">
+        <div className="lg:col-span-3 bg-slate-900/90 border border-slate-800/80 rounded-2xl p-5 flex flex-col justify-between shadow-lg">
           <div>
             <div className="flex items-center justify-between mb-1">
               <h2 className="text-sm font-mono font-semibold text-emerald-300">
@@ -324,11 +393,11 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
               <span className="text-xs font-mono text-slate-500">Resource</span>
             </div>
             <p className="text-xs text-slate-400 mb-4">
-              Poll the async RX queue for recent CRC-8 validated packets decoded from nearby
-              transmitters.
+              Poll CRC-8 validated packets along with each packet&apos;s{' '}
+              <span className="font-mono text-slate-300">rx_trigger</span> wake source.
             </p>
 
-            <div className="bg-[#07090E] border border-slate-800 rounded p-3">
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
               <div className="text-[11px] font-mono text-slate-400">Buffered Packets</div>
               <div className="text-3xl font-mono font-semibold tabular-nums text-slate-100 mt-1">
                 {inbox.length}
@@ -344,7 +413,7 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
             <button
               type="button"
               onClick={() => handleReadInbox(false)}
-              className="w-full flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 rounded transition-colors whitespace-nowrap"
+              className="w-full flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 rounded-xl transition-colors whitespace-nowrap"
             >
               <Inbox className="w-3.5 h-3.5 text-emerald-400" />
               <span>Poll Inbox</span>
@@ -352,10 +421,95 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
             <button
               type="button"
               onClick={() => handleReadInbox(true)}
-              className="w-full flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium bg-transparent hover:bg-slate-800/70 text-slate-400 hover:text-slate-200 border border-slate-800 rounded transition-colors whitespace-nowrap"
+              className="w-full flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium bg-transparent hover:bg-slate-800/70 text-slate-400 hover:text-slate-200 border border-slate-800 rounded-xl transition-colors whitespace-nowrap"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              <span>Poll & Flush</span>
+              <span>Poll &amp; Flush</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Row 2: Tri-Band Off-Grid Earth-Pulse MCP Tools */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+        <div className="bg-slate-900/90 border border-slate-800/80 rounded-2xl p-5 flex flex-col justify-between shadow-lg">
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <h2 className="text-sm font-mono font-semibold text-teal-300">
+                get_earth_pulse_sync_status
+              </h2>
+              <span className="text-xs font-mono text-slate-500">&lt; 20 Hz PLL</span>
+            </div>
+            <p className="text-xs text-slate-400 mb-3">
+              Query current Earth-pulse phase lock, estimated clock drift (ppm), ambient frequency,
+              and active listening window state.
+            </p>
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs font-mono tabular-nums text-slate-300 flex flex-wrap gap-x-4 gap-y-1">
+              <span>Mode: {earthPulseSim.pulseMode}</span>
+              <span>Freq: {earthPulseSim.detectedFreqHz.toFixed(3)} Hz</span>
+              <span>Drift: {earthPulseSim.clockDriftPpm.toFixed(0)} ppm</span>
+              <span className={earthPulseSim.phaseLocked ? 'text-emerald-400' : 'text-amber-400'}>
+                {earthPulseSim.phaseLocked ? 'Locked' : 'Acquiring'}
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleGetEarthPulseStatus}
+            className="mt-4 w-full flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 border border-teal-500/40 rounded-xl transition-colors whitespace-nowrap"
+          >
+            <Waves className="w-3.5 h-3.5" />
+            <span>Invoke get_earth_pulse_sync_status</span>
+          </button>
+        </div>
+
+        <div className="bg-slate-900/90 border border-slate-800/80 rounded-2xl p-5 flex flex-col justify-between shadow-lg">
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <h2 className="text-sm font-mono font-semibold text-cyan-300">
+                set_offgrid_duty_cycle
+              </h2>
+              <span className="text-xs font-mono text-slate-500">Power Mgmt</span>
+            </div>
+            <p className="text-xs text-slate-400 mb-3">
+              Toggle Earth-pulse-synchronized power-saving sleep/wake windows for the 48 kHz
+              ultrasonic receiver.
+            </p>
+            <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300 bg-slate-950 border border-slate-800 rounded-xl p-3">
+              <span className="font-mono">
+                Duty Cycle:{' '}
+                <strong className={offgridDutyCycle ? 'text-emerald-400' : 'text-slate-400'}>
+                  {offgridDutyCycle ? 'ENABLED' : 'CONTINUOUS'}
+                </strong>
+              </span>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={wakeOnInfrasound}
+                  onChange={(e) => handleSetDutyCycle(offgridDutyCycle, e.target.checked)}
+                  className="accent-amber-400 w-3.5 h-3.5"
+                />
+                <span>wake_on_infrasound</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="mt-4 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => handleSetDutyCycle(true, wakeOnInfrasound)}
+              className="flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/40 rounded-xl transition-colors whitespace-nowrap"
+            >
+              <Power className="w-3.5 h-3.5" />
+              <span>Enable Duty Cycle</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSetDutyCycle(false, wakeOnInfrasound)}
+              className="flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl transition-colors whitespace-nowrap"
+            >
+              <span>Continuous 48 kHz</span>
             </button>
           </div>
         </div>
@@ -365,9 +519,9 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-7 space-y-5">
           {/* Decoded Packet Table */}
-          <div className="bg-[#0F141E] border border-slate-800 rounded-md overflow-hidden">
+          <div className="bg-slate-900/90 border border-slate-800/80 rounded-2xl overflow-hidden shadow-lg">
             <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
-              <h3 className="text-sm font-medium text-slate-100">Decoded Acoustic Inbox</h3>
+              <h3 className="text-sm font-bold text-white">Decoded Acoustic Inbox</h3>
               <span className="text-xs font-mono tabular-nums text-slate-400">
                 {inbox.length} validated frames
               </span>
@@ -380,10 +534,10 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
-                    <tr className="border-b border-slate-800 text-[11px] font-mono text-slate-400 bg-[#07090E]">
+                    <tr className="border-b border-slate-800 text-[11px] font-mono text-slate-400 bg-slate-950">
                       <th className="py-2.5 px-3 font-medium">Time</th>
                       <th className="py-2.5 px-3 font-medium">Mode</th>
-                      <th className="py-2.5 px-3 font-medium">Target</th>
+                      <th className="py-2.5 px-3 font-medium">RX Trigger</th>
                       <th className="py-2.5 px-3 font-medium">Payload</th>
                       <th className="py-2.5 px-3 font-medium">CRC-8</th>
                       <th className="py-2.5 px-3 font-medium text-right">SNR</th>
@@ -398,10 +552,20 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
                         <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
                           {pkt.band === 'audible_900hz' ? '11 · Audible' : MODE_LABELS[pkt.mode]}
                         </td>
-                        <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
-                          {pkt.targetId === 0 ? '0 (BCAST)' : `Node ${pkt.targetId}`}
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <span
+                            className={
+                              pkt.rxTrigger === 'infrasound_beacon'
+                                ? 'text-amber-300'
+                                : pkt.rxTrigger === 'earth_pulse_window'
+                                ? 'text-emerald-300'
+                                : 'text-slate-400'
+                            }
+                          >
+                            {pkt.rxTrigger}
+                          </span>
                         </td>
-                        <td className="py-2.5 px-3 text-cyan-300 max-w-[220px] truncate">
+                        <td className="py-2.5 px-3 text-cyan-300 max-w-[200px] truncate">
                           {pkt.payload}
                         </td>
                         <td className="py-2.5 px-3 whitespace-nowrap">
@@ -425,9 +589,9 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
           </div>
 
           {/* MCP Client Config */}
-          <div className="bg-[#0F141E] border border-slate-800 rounded-md overflow-hidden">
+          <div className="bg-slate-900/90 border border-slate-800/80 rounded-2xl overflow-hidden shadow-lg">
             <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
-              <h3 className="text-sm font-medium text-slate-100">
+              <h3 className="text-sm font-bold text-white">
                 MCP Client Configuration (stdio transport)
               </h3>
               <button
@@ -448,29 +612,28 @@ export const McpConsoleView: React.FC<McpConsoleViewProps> = ({
                 )}
               </button>
             </div>
-            <pre className="p-4 text-xs font-mono text-slate-300 bg-[#07090E] overflow-x-auto leading-relaxed">
-              {CLAUDE_CONFIG_SNIPPET}
+            <pre className="p-4 text-xs font-mono text-slate-300 bg-slate-950 overflow-x-auto leading-relaxed">
+              {MCP_CLIENT_CONFIG}
             </pre>
           </div>
         </div>
 
         {/* Live MCP Tool Call Trace */}
-        <div className="lg:col-span-5 bg-[#0F141E] border border-slate-800 rounded-md overflow-hidden flex flex-col">
+        <div className="lg:col-span-5 bg-slate-900/90 border border-slate-800/80 rounded-2xl overflow-hidden flex flex-col shadow-lg">
           <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
-            <h3 className="text-sm font-medium text-slate-100">Tool Call JSON Trace</h3>
+            <h3 className="text-sm font-bold text-white">Tool Call JSON Trace</h3>
             <span className="text-xs font-mono text-slate-400">{traces.length} calls</span>
           </div>
-          <div className="p-4 space-y-3 overflow-y-auto max-h-[540px] flex-1 bg-[#07090E]">
+          <div className="p-4 space-y-3 overflow-y-auto max-h-[560px] flex-1 bg-slate-950">
             {traces.length === 0 ? (
               <div className="text-xs text-slate-500 text-center py-12">
-                Invoke any MCP tool on the left to inspect structured request and response
-                envelopes.
+                Invoke any MCP tool above to inspect structured request and response envelopes.
               </div>
             ) : (
               traces.map((tr) => (
                 <div
                   key={tr.id}
-                  className="border border-slate-800 rounded bg-[#0F141E] p-3 text-[11px] font-mono"
+                  className="border border-slate-800 rounded-xl bg-slate-900 p-3 text-[11px] font-mono"
                 >
                   <div className="flex items-center justify-between text-slate-400 pb-2 mb-2 border-b border-slate-800">
                     <span className="text-cyan-300 font-semibold">{tr.tool}</span>

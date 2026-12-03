@@ -32,6 +32,7 @@ export const SYM_DASH = 0b10;
 export const SYM_EOF = 0b11;
 
 export enum PacketMode {
+  SYNC_BEACON = 0b00,
   SILENT_M2M = 0b01,
   HUMAN_ALERT_M2M = 0b10,
   HUMAN_AUDIBLE_ONLY = 0b11,
@@ -44,7 +45,10 @@ export enum PacketPriority {
   CRITICAL = 0b11,
 }
 
+export type RxTriggerSource = 'continuous' | 'earth_pulse_window' | 'infrasound_beacon';
+
 export const MODE_LABELS: Record<PacketMode, string> = {
+  [PacketMode.SYNC_BEACON]: '00 · Sync Beacon / Handoff',
   [PacketMode.SILENT_M2M]: '01 · Silent M2M',
   [PacketMode.HUMAN_ALERT_M2M]: '10 · Human Alert + M2M',
   [PacketMode.HUMAN_AUDIBLE_ONLY]: '11 · Human Audible Only',
@@ -179,6 +183,8 @@ export interface DecodedPacket {
   syncConfidence: number;
   syncSampleIndex: number;
   band: 'ultrasonic' | 'audible_900hz';
+  rxTrigger: RxTriggerSource;
+  syncEpoch: number | null;
   timestamp: number;
   symbolDiagnostics: SymbolRxDiagnostic[];
 }
@@ -244,7 +250,7 @@ export function unpackHeader(headerByte: number): {
   priority: PacketPriority;
 } | null {
   const modeVal = (headerByte >> 6) & 0x03;
-  if (modeVal !== 1 && modeVal !== 2 && modeVal !== 3) {
+  if (modeVal !== 0 && modeVal !== 1 && modeVal !== 2 && modeVal !== 3) {
     return null;
   }
   return {
@@ -692,7 +698,11 @@ export function encodePacket(options: {
 
   // Build ultrasonic track
   let ultraTrack: Float32Array;
-  if (mode === PacketMode.SILENT_M2M || mode === PacketMode.HUMAN_ALERT_M2M) {
+  if (
+    mode === PacketMode.SYNC_BEACON ||
+    mode === PacketMode.SILENT_M2M ||
+    mode === PacketMode.HUMAN_ALERT_M2M
+  ) {
     const ultraLen =
       leadN + CHIRP_SAMPLES + CHIRP_GUARD_SAMPLES + frameSymbols.length * SYMBOL_SAMPLES + tailN;
     ultraTrack = new Float32Array(ultraLen);
@@ -731,7 +741,7 @@ export function encodePacket(options: {
   const mixed = new Float32Array(totalLen);
   for (let i = 0; i < totalLen; i++) {
     let sample = 0;
-    if (mode === PacketMode.SILENT_M2M) {
+    if (mode === PacketMode.SYNC_BEACON || mode === PacketMode.SILENT_M2M) {
       sample = 0.85 * ultraPadded[i];
     } else if (mode === PacketMode.HUMAN_ALERT_M2M) {
       sample = 0.55 * ultraPadded[i] + humanPadded[i];
@@ -959,6 +969,8 @@ export function demodulateUltrasonic(
       syncConfidence: peakVal,
       syncSampleIndex: peakIdx,
       band: 'ultrasonic',
+      rxTrigger: 'continuous',
+      syncEpoch: null,
       timestamp: Date.now(),
       symbolDiagnostics: diagnostics,
     },
@@ -1042,6 +1054,8 @@ export function demodulateHumanMorse(audio: Float32Array): DecodedPacket | null 
     syncConfidence: 1.0,
     syncSampleIndex: 0,
     band: 'audible_900hz',
+    rxTrigger: 'continuous',
+    syncEpoch: null,
     timestamp: Date.now(),
     symbolDiagnostics: [],
   };

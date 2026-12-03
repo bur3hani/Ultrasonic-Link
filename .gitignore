@@ -1,7 +1,19 @@
+# Node / Web Build
 node_modules/
 build/
 dist/
 coverage/
+
+# Python Artifacts & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# OS & Secrets
 .DS_Store
 *.log
 .env*
